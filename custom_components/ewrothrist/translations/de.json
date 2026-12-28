@@ -3,28 +3,48 @@
     "step": {
       "user": {
         "title": "EW Rothrist Kundenportal",
-        "description": "Zugangsdaten des EWR-Kundenportals (ewrothrist.ch).",
+        "description": "Zugangsdaten des Kundenportals (kundenportal.ewrothrist.ch). Danach schickt das Portal einen Code.\n\nAm neuen Portal noch nie angemeldet? Dann setz dort im Browser zuerst über «Passwort vergessen?» ein neues Passwort.",
         "data": {
           "email": "E-Mail-Adresse",
           "password": "Passwort"
         }
       },
+      "code": {
+        "title": "Code eingeben",
+        "description": "Das Portal hat dir gerade einen Code geschickt, normalerweise per E-Mail.",
+        "data": {
+          "code": "Code"
+        }
+      },
       "reauth_confirm": {
         "title": "Neu anmelden",
-        "description": "Das Portal hat die Anmeldung abgelehnt. Bitte Passwort erneut eingeben.",
+        "description": "Home Assistant braucht für neue Werte wieder eine Anmeldung, höchstens einmal im Monat. Lass das Feld leer, wenn dein Passwort für kundenportal.ewrothrist.ch noch gleich ist. Danach schickt das Portal einen Code.\n\nAm neuen Portal noch nie angemeldet? Dann setz dort im Browser zuerst über «Passwort vergessen?» ein neues Passwort.",
+        "data": {
+          "password": "Passwort"
+        }
+      },
+      "reconfigure": {
+        "title": "Neu anmelden",
+        "description": "Home Assistant holt danach alle Werte seit der letzten Anmeldung. Lass das Feld leer, wenn dein Passwort für kundenportal.ewrothrist.ch noch gleich ist. Danach schickt das Portal einen Code.\n\nAm neuen Portal noch nie angemeldet? Dann setz dort im Browser zuerst über «Passwort vergessen?» ein neues Passwort.",
         "data": {
           "password": "Passwort"
         }
       }
     },
     "error": {
-      "invalid_auth": "Anmeldung fehlgeschlagen - E-Mail oder Passwort falsch.",
+      "invalid_auth": "Anmeldung fehlgeschlagen: E-Mail oder Passwort falsch.",
+      "invalid_code": "Der Code ist falsch oder abgelaufen. Für einen neuen Code das Fenster schliessen und neu beginnen.",
+      "too_many_attempts": "Zu viele Versuche. Bitte später nochmals versuchen.",
+      "accept_terms": "Bitte zuerst im Browser auf kundenportal.ewrothrist.ch anmelden und die Nutzungsbedingungen bestätigen.",
+      "change_password": "Das Portal verlangt ein neues Passwort. Bitte im Browser auf kundenportal.ewrothrist.ch ändern und dann hier eingeben.",
+      "maintenance": "Das Kundenportal wird gerade gewartet. Bitte später nochmals versuchen.",
       "cannot_connect": "Portal nicht erreichbar.",
       "unknown": "Unerwarteter Fehler."
     },
     "abort": {
       "already_configured": "Dieses Konto ist bereits eingerichtet.",
-      "reauth_successful": "Anmeldung aktualisiert."
+      "reauth_successful": "Angemeldet. Home Assistant holt jetzt die neuen Werte.",
+      "reconfigure_successful": "Angemeldet. Home Assistant holt jetzt die neuen Werte."
     }
   },
   "options": {
@@ -32,18 +52,40 @@
       "init": {
         "title": "Abruf-Einstellungen",
         "data": {
-          "scan_interval_minutes": "Abrufintervall (Minuten)",
-          "backfill_days": "Historie beim Erst-Import (Tage)"
+          "scan_interval_minutes": "Abrufintervall (Minuten, höchstens 240)",
+          "backfill_days": "Historie (Tage)"
+        },
+        "data_description": {
+          "backfill_days": "So weit zurück werden Stromwerte geholt. Nach jeder Anmeldung wird die ganze Zeit nochmals verglichen, falls das Portal Werte nachliefert."
         }
       }
     }
   },
   "entity": {
     "sensor": {
-      "last_power": { "name": "Letzte Leistung" },
-      "data_until": { "name": "Daten aktuell bis" },
-      "energy_today": { "name": "Verbrauch heute (Teildaten)" },
-      "energy_yesterday": { "name": "Verbrauch gestern" }
+      "last_power": {
+        "name": "Letzte Leistung"
+      },
+      "data_until": {
+        "name": "Daten aktuell bis"
+      },
+      "energy_today": {
+        "name": "Verbrauch heute (Teildaten)"
+      },
+      "energy_yesterday": {
+        "name": "Verbrauch gestern"
+      },
+      "water_last_bill": {
+        "name": "Wasserverbrauch letzte Abrechnung",
+        "state_attributes": {
+          "from": {
+            "name": "Von"
+          },
+          "until": {
+            "name": "Bis"
+          }
+        }
+      }
     }
   }
 }

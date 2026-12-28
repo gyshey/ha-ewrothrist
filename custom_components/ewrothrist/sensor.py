@@ -1,8 +1,7 @@
 """Sensors for the EW Rothrist Smart Meter integration.
 
-The load profile arrives with a few hours of lag, so these sensors are
-informational companions to the long-term statistics import (which is what
-the Energy dashboard uses).
+The load profile arrives late, so these sensors are informational companions
+to the long-term statistics import (which is what the Energy dashboard uses).
 """
 
 from __future__ import annotations
@@ -17,14 +16,14 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfEnergy, UnitOfPower
+from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import EwrConfigEntry
-from .const import DOMAIN
+from .const import DOMAIN, PORTAL_URL
 from .coordinator import EwrCoordinator, EwrData
 
 
@@ -33,6 +32,13 @@ class EwrSensorDescription(SensorEntityDescription):
     """Sensor description with value extractor."""
 
     value_fn: Callable[[EwrData], float | datetime | None]
+    attributes_fn: Callable[[EwrData], dict[str, str] | None] = lambda _: None
+
+
+def _billing_period(data: EwrData) -> dict[str, str] | None:
+    if data.water is None:
+        return None
+    return {"from": data.water.start.isoformat(), "until": data.water.until.isoformat()}
 
 
 SENSORS: tuple[EwrSensorDescription, ...] = (
@@ -42,13 +48,13 @@ SENSORS: tuple[EwrSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
         device_class=SensorDeviceClass.POWER,
         suggested_display_precision=2,
-        value_fn=lambda d: d.last_slot_kw,
+        value_fn=lambda d: d.last_power_kw,
     ),
     EwrSensorDescription(
         key="data_until",
         translation_key="data_until",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value_fn=lambda d: d.last_slot_time,
+        value_fn=lambda d: d.data_until,
     ),
     EwrSensorDescription(
         key="energy_today",
@@ -67,6 +73,15 @@ SENSORS: tuple[EwrSensorDescription, ...] = (
         state_class=SensorStateClass.TOTAL,
         suggested_display_precision=2,
         value_fn=lambda d: d.energy_yesterday_kwh,
+    ),
+    EwrSensorDescription(
+        key="water_last_bill",
+        translation_key="water_last_bill",
+        native_unit_of_measurement=UnitOfVolume.CUBIC_METERS,
+        device_class=SensorDeviceClass.WATER,
+        suggested_display_precision=2,
+        value_fn=lambda d: d.water.volume_m3 if d.water else None,
+        attributes_fn=_billing_period,
     ),
 )
 
@@ -97,9 +112,13 @@ class EwrSensor(CoordinatorEntity[EwrCoordinator], SensorEntity):
             name="EW Rothrist Smart Meter",
             manufacturer="EW Rothrist AG",
             model=coordinator.meter,
-            configuration_url="https://www.ewrothrist.ch/de/services/lastgang.php",
+            configuration_url=PORTAL_URL,
         )
 
     @property
     def native_value(self) -> float | datetime | None:
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        return self.entity_description.attributes_fn(self.coordinator.data)

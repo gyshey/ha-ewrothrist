@@ -1,261 +1,490 @@
-"""Client for the EW Rothrist customer portal (Weblication CMS).
+"""Client for the EW Rothrist customer portal (kundenportal.ewrothrist.ch).
 
-The portal has no JSON API: after a multipart form login the load-profile
-page (lastgang.php) renders the 15-minute values server-side as an HTML
-table.  This client logs in, requests arbitrary date ranges
-(zeitraum=datum) and parses the table rows.
+Since December 2026 the portal is a web app on top of a JSON interface. This
+client uses the same requests as the web app:
 
-Quirks discovered by inspection (2026-07):
-- Login: POST multipart email/passwort/leerLassen(honeypot, empty)/
-  loginFormSent=1; success iff the response contains "logout.php".
-- Unauthenticated requests to lastgang.php redirect (302) to login.php.
-- Values are average power in kW per 15-minute slot; slots that have not
-  been delivered yet are rendered as 0.00 (indistinguishable from a true
-  zero, callers must trim the trailing zero run).
-- Date range requests up to 31 days keep the 15-minute resolution.
-- The page carries a CSV export link; that export is preferred over the
-  table markup (see _async_slots_from).
-- A maintenance page is served as a normal 200 with the logged-in sidebar,
-  so it has to be detected explicitly.
-- Timestamps are real local wall-clock times, confirmed at both DST
-  switches (verified 2026-07 against the live portal):
-    * spring 29.03.2026, a 23-hour day -> 92 slots, 02:00-02:45 correctly
-      absent (01:45 is followed by 03:00);
-    * autumn 26.10.2025, a 25-hour day -> 96 slots, the repeated
-      02:00-02:45 block is *not* reported.
-  So the mapping to Europe/Zurich is sound, and once a year one hour is
-  simply missing from the portal's own data. The fold handling below stays
-  in place in case a meter ever does report the repeat.
+- ``POST /user/login`` with e-mail and password returns a ``state``. Only
+  ``success`` carries a usable token; ``2fa`` wants a code sent by e-mail or
+  SMS, ``terms``, ``change`` and ``reset`` need the customer in a browser.
+- ``POST /user/2fa`` completes the sign-in with that code.
+- ``POST /user/refresh`` renews the token without password and code, but only
+  within ten hours after the sign-in. Then the session is over for good.
 """
 
 from __future__ import annotations
 
+import json
 import logging
-import re
-from dataclasses import dataclass
+import ssl
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from typing import Any
 
 import aiohttp
 
-from .const import (
-    CSV_URL,
-    LASTGANG_URL,
-    LOGIN_URL,
-    MAX_DAYS_PER_REQUEST,
-    METER_TZ,
-    OBIS_CONSUMPTION,
-    TYPE_CONSUMPTION,
-)
+from .const import API_URL
 
 _LOGGER = logging.getLogger(__name__)
 
-_ROW_RE = re.compile(
-    r"data-title='Zeitstempel'>\s*"
-    r"(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2})\s*</td>"
-    r"\s*<td[^>]*>\s*([0-9.,-]*)\s*<",
-)
-_METER_RE = re.compile(
-    r"<select[^>]*id='zaehler'.*?</select>", re.DOTALL
-)
-_OPTION_RE = re.compile(r"<option[^>]*value='([^']+)'")
-# The rendered page offers "Als CSV exportieren"; the id is a per-render
-# uniqid() the server maps back to the table it just built for this session.
-_CSV_LINK_RE = re.compile(r"csvTable\.php\?i=([A-Za-z0-9]+)")
-# Observed 2026-07: the portal answers with a 200 "Wartungsarbeiten" page
-# (services/error.php) that still renders the logged-in sidebar.
-_MAINTENANCE_RE = re.compile(r"Wartungsarbeiten", re.I)
-_CSV_ROW_RE = re.compile(
-    r'^"(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2})";"([0-9.,-]*)"'
-)
+_TIMEOUT = 60
+# Renew the token this long before it expires (the web app does the same).
+_RENEW_EARLY_SECONDS = 300
+
+# Wording of the portal, including its own typo in "emailUnkown".
+_CREDENTIAL_CODES = {
+    "error.user.credentials",
+    "error.user.emailUnkown",
+    "error.user.passwordWrong",
+    "error.user.unknown",
+    "error.user.disabled",
+}
+_WRONG_CODE_CODES = {"error.user.codeWrong", "error.user.codeExpired"}
+_LIMIT_CODES = {"error.user.limit", "error.user.retryLimit"}
+_CUSTOMER_SYSTEM_DOWN = "error.innosolv.unavailable"
+_CREDENTIAL_STATUS = {400, 401, 403, 422}
+_REFUSED_TOKEN_STATUS = {401, 419}
+_REFUSED_RENEWAL_STATUS = {200, 400, 401, 403, 419, 422}
+_BROWSER_STEPS = {"terms": "terms", "change": "password", "reset": "password"}
+
+_DELIVERY_ADDRESS = "Zustelladresse"
+_NOT_ELECTRICITY = {2, 3}  # water, gas
+_FROM_THE_GRID = "importEnergyTotal"
+_HOUR = 60
+_WATER = "3000"
+_YEARS_OF_BILLS = 10
 
 
 class EwrAuthError(Exception):
-    """Login failed (wrong credentials or changed login form)."""
+    """The portal refused the credentials."""
+
+
+class EwrCodeError(EwrAuthError):
+    """The one-time code is wrong or expired."""
+
+
+class EwrTwoFactorError(EwrAuthError):
+    """The portal wants a one-time code on top of the password."""
+
+    def __init__(self, channel: str, size: int) -> None:
+        super().__init__(f"Portal asks for a code sent by {channel}")
+        self.channel = channel
+        self.size = size
+
+
+class EwrActionRequiredError(EwrAuthError):
+    """The customer has to do something in the browser first."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__(f"Portal requires a step in the browser: {step}")
+        self.step = step
+
+
+class EwrSessionOverError(EwrAuthError):
+    """A session is over that only the customer can open again, with a code."""
+
+    def __init__(self, ended: float) -> None:
+        super().__init__("The session is over, a new code is needed")
+        self.ended = ended  # seconds since 1970
 
 
 class EwrConnectionError(Exception):
-    """Portal not reachable or returned an unexpected response."""
+    """Portal not reachable or it returned something unexpected."""
 
 
 class EwrMaintenanceError(EwrConnectionError):
-    """Portal served its maintenance page instead of the data."""
+    """The portal announces maintenance."""
+
+
+class EwrLimitError(EwrConnectionError):
+    """The portal accepts no more attempts for the moment."""
+
+
+@dataclass(frozen=True, slots=True)
+class PortalSession:
+    """What it takes to stay signed in. Times are in seconds since 1970."""
+
+    token: str
+    token_until: float | None  # None: unknown, use it until it is refused
+    refresh: str
+    refresh_until: float
+    with_code: bool
+
+    def token_is_valid(self) -> bool:
+        """Whether the token can still be used for a while."""
+        return (
+            self.token_until is None
+            or time.time() < self.token_until - _RENEW_EARLY_SECONDS
+        )
+
+    def is_renewable(self) -> bool:
+        """Whether the portal should still accept a renewal."""
+        return bool(self.refresh) and time.time() < self.refresh_until
+
+
+@dataclass(frozen=True, slots=True)
+class MeteringPoint:
+    """A metering point and the account it belongs to."""
+
+    code: str
+    account: str
+    role: str
 
 
 @dataclass(slots=True)
 class SlotValue:
-    """One 15-minute load profile slot."""
+    """Consumption in one slot of the load profile."""
 
-    start: datetime  # timezone-aware (Europe/Zurich, folds resolved)
-    power_kw: float
+    start: datetime  # timezone-aware
+    minutes: int
+    energy_kwh: float
 
     @property
-    def energy_kwh(self) -> float:
-        return self.power_kw * 0.25
+    def end(self) -> datetime:
+        """End of the slot."""
+        return self.start + timedelta(minutes=self.minutes)
+
+    @property
+    def power_kw(self) -> float:
+        """Average power during the slot."""
+        return self.energy_kwh * 60 / self.minutes
 
 
-def trim_undelivered_tail(slots: list["SlotValue"]) -> list["SlotValue"]:
-    """Drop the trailing run of 0.00 slots (not yet delivered by the DSO)."""
-    last_nonzero = -1
-    for i, slot in enumerate(slots):
-        if slot.power_kw > 0:
-            last_nonzero = i
-    if last_nonzero < 0:
-        return []
-    return slots[: last_nonzero + 1]
+@dataclass(frozen=True, slots=True)
+class WaterBill:
+    """Water used in one billing period."""
+
+    start: date
+    until: date  # last day
+    volume_m3: float
+
+
+def _timestamp(value: Any) -> float | None:
+    """Turn a time of the portal (text or milliseconds) into seconds."""
+    if isinstance(value, (int, float)):
+        return value / 1000
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _accounts(answer: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """Yield every account with its roles, the way the web app offers them."""
+    for group in answer.get("data") or []:
+        roles = group.get("subject_roles") or []
+        for subject in group.get("subjects") or []:
+            if subject.get("type") == "zusteller":
+                yield subject["mandant_subject"], _DELIVERY_ADDRESS
+            elif subject.get("type") == "normal":
+                for role in roles:
+                    if role != _DELIVERY_ADDRESS:
+                        yield subject["mandant_subject"], role
+
+
+def _hours(answer: Any) -> list[SlotValue]:
+    """Read the hourly consumption out of an answer of the load profile.
+
+    An hour the portal has no (or not all) values for comes as ``null``.
+    Anything unexpected is an outage: no data is better than wrong
+    consumption in the statistics.
+    """
+    try:
+        if not answer["series"]:
+            return []
+        grid = [
+            series
+            for series in answer["series"]
+            if series["key"] == _FROM_THE_GRID and series["variant"] is None
+        ]
+        if len(grid) != 1 or grid[0]["unit"] != "kWh" or answer["interval"] != _HOUR:
+            raise ValueError("no hourly consumption in kWh")
+        hours = [
+            SlotValue(datetime.fromisoformat(at), _HOUR, float(point["v"]))
+            for at, point in zip(answer["axis"], grid[0]["points"], strict=True)
+            if point["v"] is not None
+        ]
+        if any(hour.start.utcoffset() is None for hour in hours):
+            raise ValueError("times without offset")
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        raise EwrConnectionError(f"Load profile in an unknown format: {err!r}") from err
+    return hours
+
+
+def _water_bills(answer: Any) -> list[WaterBill]:
+    """Read the billed water out of an answer of the consumption page."""
+    try:
+        bills = []
+        for series in answer["series"]:
+            if series["key"] != _WATER:
+                continue
+            if series["unit"] != "m3":
+                raise ValueError(f"water in {series['unit']}")
+            bills += [
+                WaterBill(
+                    date.fromisoformat(period["from"]),
+                    date.fromisoformat(period["until"]),
+                    float(volume),
+                )
+                for period, volume in zip(answer["buckets"], series["values"], strict=True)
+                if volume is not None
+            ]
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        raise EwrConnectionError(f"Consumption in an unknown format: {err!r}") from err
+    return sorted(bills, key=lambda bill: bill.until)
 
 
 class EwrClient:
     """Session-holding client for the EW Rothrist portal."""
 
-    def __init__(self, session: aiohttp.ClientSession, email: str, password: str) -> None:
-        self._session = session
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        email: str,
+        password: str,
+        ssl_context: ssl.SSLContext | None = None,
+        *,
+        stored: dict[str, Any] | None = None,
+        on_session: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Create a client.
+
+        ``on_session`` receives every new session, to be handed back as
+        ``stored`` after a restart.
+        """
+        self._http = session
         self._email = email
         self._password = password
-        self._tz = ZoneInfo(METER_TZ)
-
-    async def async_login(self) -> None:
-        """Log in and keep the session cookie in the client session."""
-        form = aiohttp.FormData()
-        form.add_field("email", self._email)
-        form.add_field("passwort", self._password)
-        form.add_field("leerLassen", "")  # honeypot, must stay empty
-        form.add_field("loginFormSent", "1")
-        try:
-            async with self._session.post(LOGIN_URL, data=form, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                text = await resp.text()
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise EwrConnectionError(f"Login request failed: {err}") from err
-        if "logout.php" not in text:
-            raise EwrAuthError("Portal rejected the credentials")
-        _LOGGER.debug("Logged in to EW Rothrist portal as %s", self._email)
-
-    async def _async_get_lastgang(self, params: dict[str, str]) -> str:
-        """GET lastgang.php, re-logging in once if the session expired."""
-        for attempt in (1, 2):
+        self._ssl = ssl_context
+        self._on_session = on_session
+        self._session: PortalSession | None = None
+        if stored:
             try:
-                async with self._session.get(
-                    LASTGANG_URL, params=params, timeout=aiohttp.ClientTimeout(total=60)
-                ) as resp:
-                    text = await resp.text()
-                    final_url = str(resp.url)
-            except (aiohttp.ClientError, TimeoutError) as err:
-                raise EwrConnectionError(f"Portal request failed: {err}") from err
-            if "login.php" not in final_url and "logout.php" in text:
-                # The maintenance page is a normal 200 and still carries the
-                # logged-in sidebar, so it passes the session check above.
-                # Treat it as "portal down", not as "no consumption".
-                if "error.php" in final_url or _MAINTENANCE_RE.search(text):
-                    raise EwrMaintenanceError(
-                        "Portal is in maintenance; consumption data unavailable"
-                    )
-                return text
-            if attempt == 1:
-                _LOGGER.debug("Session expired, logging in again")
-                await self.async_login()
-        raise EwrConnectionError("Still redirected to login after re-authentication")
+                self._session = PortalSession(**stored)
+            except TypeError:
+                _LOGGER.debug("Stored session is not usable")
+        self._points: dict[str, MeteringPoint] = {}
 
     async def async_get_meters(self) -> list[str]:
-        """Return the meter ids selectable in the portal."""
-        today = date.today().strftime("%d.%m.%Y")
-        html = await self._async_get_lastgang(
-            {"zeitraum": "datum", "datum_von": today, "datum_bis": today}
-        )
-        sel = _METER_RE.search(html)
-        if not sel:
-            raise EwrConnectionError("Meter dropdown not found on portal page")
-        meters = _OPTION_RE.findall(sel.group(0))
-        if not meters:
-            raise EwrConnectionError("No meters listed in portal dropdown")
-        return meters
+        """Return the codes of all electricity metering points."""
+        await self._async_load_points()
+        return list(self._points)
 
     async def async_fetch_range(
         self, meter: str, start: date, end: date
     ) -> list[SlotValue]:
-        """Fetch consumption slots for [start, end] (inclusive, local dates).
-
-        Splits into portal-sized chunks automatically and returns the slots
-        sorted by time.  Trailing not-yet-delivered slots are included as
-        0.0 - callers trim them.
-        """
-        slots: list[SlotValue] = []
-        chunk_start = start
-        while chunk_start <= end:
-            chunk_end = min(chunk_start + timedelta(days=MAX_DAYS_PER_REQUEST - 1), end)
-            params = {
-                "zaehler": meter,
-                "type": TYPE_CONSUMPTION,
-                "obiscode": OBIS_CONSUMPTION,
-                "zeitraum": "datum",
-                "datum_von": chunk_start.strftime("%d.%m.%Y"),
-                "datum_bis": chunk_end.strftime("%d.%m.%Y"),
-            }
-            html = await self._async_get_lastgang(params)
-            chunk = await self._async_slots_from(html)
-            _LOGGER.debug(
-                "Fetched %s slots for %s..%s", len(chunk), chunk_start, chunk_end
+        """Fetch the hourly consumption from start to end, both included."""
+        point = await self._async_point(meter)
+        hours: list[SlotValue] = []
+        anchor = start
+        while anchor <= end:
+            answer = await self.async_get(
+                f"/load-profile/{point.account}/{point.role}/series",
+                {
+                    "meteringCode": point.code,
+                    "granularity": "week",
+                    "interval": _HOUR,
+                    "anchor": anchor.isoformat(),
+                },
             )
-            slots.extend(chunk)
-            chunk_start = chunk_end + timedelta(days=1)
-        slots.sort(key=lambda s: s.start)
-        return slots
+            hours += _hours(answer)
+            anchor += timedelta(days=7 - anchor.weekday())  # next Monday
+        return [hour for hour in hours if start <= hour.start.date() <= end]
 
-    async def _async_slots_from(self, html: str) -> list[SlotValue]:
-        """Prefer the portal's own CSV export, fall back to the HTML table.
+    async def async_fetch_water(self, meter: str, until: date) -> list[WaterBill]:
+        """Fetch the water consumption of all billing periods, oldest first.
 
-        The rendered page carries an "Als CSV exportieren" link whose id the
-        server maps back to the table it just built. That export is a stable,
-        machine-readable contract; scraping the table markup is the fallback
-        for the case where the link is missing or the download fails.
+        The portal has no load profile for water, only what has been billed.
         """
-        match = _CSV_LINK_RE.search(html)
-        if match:
+        point = await self._async_point(meter)
+        answer = await self.async_get(
+            f"/cost-usage/{point.account}/{point.role}/series",
+            {
+                "view": "usage",
+                "grouping": "term",
+                "from": f"{until.year - _YEARS_OF_BILLS}-01",
+                "until": f"{until:%Y-%m}",
+            },
+        )
+        return _water_bills(answer)
+
+    async def _async_point(self, meter: str) -> MeteringPoint:
+        if meter not in self._points:
+            await self._async_load_points()
+        if (point := self._points.get(meter)) is None:
+            raise EwrConnectionError(f"Metering point {meter} is not listed in the portal")
+        return point
+
+    async def _async_load_points(self) -> None:
+        found: dict[str, MeteringPoint] = {}
+        problem = EwrConnectionError("The portal lists no metering point")
+        for account, role in _accounts(await self.async_get("/user/current/subject-roles")):
             try:
-                async with self._session.get(
-                    CSV_URL,
-                    params={"i": match.group(1)},
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as resp:
-                    if resp.status == 200:
-                        slots = self._parse_csv(await resp.text())
-                        if slots:
-                            return slots
-                    _LOGGER.debug("CSV export returned status %s", resp.status)
-            except (aiohttp.ClientError, TimeoutError) as err:
-                _LOGGER.debug("CSV export failed (%s), parsing HTML instead", err)
-        else:
-            _LOGGER.debug("No CSV export link on page, parsing HTML instead")
-        return self._parse_table(html)
-
-    def _parse_csv(self, csv_text: str) -> list[SlotValue]:
-        """Parse the portal's CSV export (semicolon separated, quoted)."""
-        rows = []
-        for line in csv_text.splitlines():
-            m = _CSV_ROW_RE.match(line.strip())
-            if m:
-                rows.append(m.groups())
-        return self._to_slots(rows)
-
-    def _parse_table(self, html: str) -> list[SlotValue]:
-        """Parse the server-rendered table into slot values."""
-        return self._to_slots(m.groups() for m in _ROW_RE.finditer(html))
-
-    def _to_slots(self, rows) -> list[SlotValue]:
-        """Turn (dd, mm, yyyy, HH, MM, value) tuples into slot values."""
-        slots: list[SlotValue] = []
-        seen: set[datetime] = set()
-        for day, month, year, hour, minute, raw in rows:
-            raw = raw.replace(",", ".").strip()
-            try:
-                value = float(raw) if raw not in ("", "-") else 0.0
-            except ValueError:
+                answer = await self.async_get(
+                    f"/load-profile/{account}/{role}/metering-points"
+                )
+            except EwrConnectionError as err:
+                problem = err
                 continue
-            naive = datetime(int(year), int(month), int(day), int(hour), int(minute))
-            # DST end (autumn): the 02:00-02:45 slots appear twice; the
-            # second occurrence is the post-transition (fold=1) hour.
-            fold = 1 if naive in seen else 0
-            seen.add(naive)
-            slots.append(
-                SlotValue(start=naive.replace(tzinfo=self._tz, fold=fold), power_kw=value)
+            for point in answer.get("meteringPoints") or []:
+                if point.get("energyType") not in _NOT_ELECTRICITY:
+                    code = point["meteringCode"]
+                    found.setdefault(code, MeteringPoint(code, account, role))
+        if not found:
+            raise problem
+        self._points = found
+
+    async def async_login(self) -> None:
+        """Sign in with e-mail and password."""
+        await self._async_check_maintenance()
+        await self._async_sign_in(
+            "/user/login", {"email": self._email, "password": self._password}
+        )
+
+    async def async_submit_code(self, code: str) -> None:
+        """Complete the sign-in with the one-time code the portal has sent."""
+        await self._async_sign_in(
+            "/user/2fa",
+            {"email": self._email, "password": self._password, "code": code},
+            with_code=True,
+        )
+
+    async def async_get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """Read from the portal, renewing the session when necessary."""
+        for attempt in (1, 2):
+            token = await self._async_token(rejected=attempt == 2)
+            status, data = await self._async_send("GET", path, params=params, token=token)
+            if status == 200:
+                return data
+            if status not in _REFUSED_TOKEN_STATUS:
+                break
+            _LOGGER.debug("Portal rejected the session")
+        raise EwrConnectionError(
+            f"Portal answered {path} with {status} ({data.get('messageCode')})"
+        )
+
+    async def _async_token(self, rejected: bool) -> str:
+        """Return a usable token, by renewing or signing in if necessary.
+
+        Signing in would send the customer a code nobody asked for. So this
+        happens only when the last sign-in did not need one.
+        """
+        if (session := self._session) is None:
+            raise EwrSessionOverError(0.0)
+        if session.token_is_valid() and not rejected:
+            return session.token
+        if session.is_renewable() and await self._async_renew(session):
+            return self._session.token
+        if session.with_code:
+            raise EwrSessionOverError(self._session.refresh_until)
+        await self.async_login()
+        return self._session.token
+
+    async def _async_renew(self, session: PortalSession) -> bool:
+        """Renew the session; False if the portal does not accept it any more."""
+        status, data = await self._async_send(
+            "POST", "/user/refresh", body={"refresh": session.refresh}
+        )
+        if status == 200 and data.get("state") == "success":
+            self._take_session(data, session)
+            return True
+        code = data.get("messageCode")
+        if status not in _REFUSED_RENEWAL_STATUS or code in {
+            *_LIMIT_CODES,
+            _CUSTOMER_SYSTEM_DOWN,
+        }:
+            raise EwrConnectionError(f"Session not renewed ({code or status})")
+        _LOGGER.debug("Portal refused to renew the session (%s)", code or status)
+        now = time.time()
+        self._keep(replace(session, token_until=now, refresh_until=now))
+        return False
+
+    async def _async_sign_in(
+        self, path: str, body: dict[str, Any], with_code: bool = False
+    ) -> None:
+        status, data = await self._async_send("POST", path, body=body)
+        code = data.get("messageCode")
+        if code in _WRONG_CODE_CODES:
+            raise EwrCodeError(f"Portal refused the one-time code ({code})")
+        if code in _LIMIT_CODES:
+            raise EwrLimitError(f"Too many attempts ({code})")
+        if code in _CREDENTIAL_CODES or (code is None and status in _CREDENTIAL_STATUS):
+            raise EwrAuthError(f"Portal refused the sign-in ({code or status})")
+        if status != 200:
+            raise EwrConnectionError(f"Sign-in not possible ({code or status})")
+        self._take_session(data, PortalSession("", None, "", time.time(), with_code))
+        _LOGGER.debug("Signed in to the EW Rothrist portal")
+
+    async def _async_check_maintenance(self) -> None:
+        status, data = await self._async_send("GET", "/status")
+        maintenance = data.get("maintenance") or {}
+        if status == 200 and maintenance.get("enabled"):
+            raise EwrMaintenanceError(
+                f"Portal is in maintenance until {maintenance.get('end') or 'further notice'}"
             )
-        return slots
+
+    def _take_session(self, data: dict[str, Any], before: PortalSession) -> None:
+        """Keep the tokens of a successful sign-in, or say what is missing."""
+        state = data.get("state")
+        if state == "2fa":
+            raise EwrTwoFactorError(data.get("notify") or "email", data.get("size") or 6)
+        if state in _BROWSER_STEPS:
+            raise EwrActionRequiredError(_BROWSER_STEPS[state])
+        if state != "success" or not data.get("token"):
+            raise EwrConnectionError(f"Unexpected answer to the sign-in ({state})")
+        session = replace(
+            before, token=data["token"], token_until=_timestamp(data.get("expire"))
+        )
+        refresh, refresh_until = data.get("refresh"), _timestamp(data.get("refresh_end"))
+        if refresh and refresh_until:
+            session = replace(session, refresh=refresh, refresh_until=refresh_until)
+        self._keep(session)
+
+    def _keep(self, session: PortalSession) -> None:
+        self._session = session
+        if self._on_session is not None:
+            self._on_session(asdict(session))
+
+    async def _async_send(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        token: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Send one request and return status and decoded answer."""
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        options: dict[str, Any] = {"headers": headers}
+        if body is not None:
+            options["json"] = body
+        if params is not None:
+            options["params"] = params
+        if self._ssl is not None:
+            options["ssl"] = self._ssl
+        try:
+            async with self._http.request(
+                method,
+                f"{API_URL}{path}",
+                timeout=aiohttp.ClientTimeout(total=_TIMEOUT),
+                **options,
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise EwrConnectionError(
+                f"Portal not reachable: {type(err).__name__} {err}".strip()
+            ) from err
+        try:
+            answer = json.loads(text)
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise EwrConnectionError(
+                f"Portal answered {path} with {status} but without data"
+            )
+        return status, answer

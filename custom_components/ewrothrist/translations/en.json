@@ -3,28 +3,48 @@
     "step": {
       "user": {
         "title": "EW Rothrist customer portal",
-        "description": "Credentials for the EWR customer portal (ewrothrist.ch).",
+        "description": "Credentials for the customer portal (kundenportal.ewrothrist.ch). The portal then sends a code.\n\nNever signed in to the new portal? Then first set a new password there in a browser, using «Passwort vergessen?».",
         "data": {
           "email": "Email address",
           "password": "Password"
         }
       },
+      "code": {
+        "title": "Enter the code",
+        "description": "The portal has just sent you a code, usually by email.",
+        "data": {
+          "code": "Code"
+        }
+      },
       "reauth_confirm": {
-        "title": "Re-authenticate",
-        "description": "The portal rejected the login. Please re-enter your password.",
+        "title": "Sign in again",
+        "description": "Home Assistant needs you to sign in again to get new values, once a month at most. Leave the field empty if your password for kundenportal.ewrothrist.ch is still the same. The portal then sends you a code.\n\nNever signed in to the new portal? Then set a new password there first, in your browser, using «Passwort vergessen?».",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Sign in again",
+        "description": "Home Assistant then fetches all values since the last sign-in. Leave the field empty if your password for kundenportal.ewrothrist.ch is still the same. The portal then sends you a code.\n\nNever signed in to the new portal? Then set a new password there first, in your browser, using «Passwort vergessen?».",
         "data": {
           "password": "Password"
         }
       }
     },
     "error": {
-      "invalid_auth": "Login failed - wrong email or password.",
+      "invalid_auth": "Login failed: wrong email or password.",
+      "invalid_code": "The code is wrong or has expired. To get a new one, close this window and start again.",
+      "too_many_attempts": "Too many attempts. Please try again later.",
+      "accept_terms": "Please sign in at kundenportal.ewrothrist.ch in a browser first and accept the terms of use.",
+      "change_password": "The portal requires a new password. Please change it at kundenportal.ewrothrist.ch in a browser, then enter it here.",
+      "maintenance": "The customer portal is under maintenance. Please try again later.",
       "cannot_connect": "Portal unreachable.",
       "unknown": "Unexpected error."
     },
     "abort": {
       "already_configured": "This account is already configured.",
-      "reauth_successful": "Credentials updated."
+      "reauth_successful": "Signed in. Home Assistant is now fetching the new values.",
+      "reconfigure_successful": "Signed in. Home Assistant is now fetching the new values."
     }
   },
   "options": {
@@ -32,18 +52,40 @@
       "init": {
         "title": "Polling settings",
         "data": {
-          "scan_interval_minutes": "Polling interval (minutes)",
-          "backfill_days": "History on first import (days)"
+          "scan_interval_minutes": "Polling interval (minutes, 240 at most)",
+          "backfill_days": "History (days)"
+        },
+        "data_description": {
+          "backfill_days": "How far back electricity values are fetched. After each sign-in the whole period is compared again, in case the portal delivers values late."
         }
       }
     }
   },
   "entity": {
     "sensor": {
-      "last_power": { "name": "Last power" },
-      "data_until": { "name": "Data up to" },
-      "energy_today": { "name": "Consumption today (partial)" },
-      "energy_yesterday": { "name": "Consumption yesterday" }
+      "last_power": {
+        "name": "Last power"
+      },
+      "data_until": {
+        "name": "Data up to"
+      },
+      "energy_today": {
+        "name": "Consumption today (partial)"
+      },
+      "energy_yesterday": {
+        "name": "Consumption yesterday"
+      },
+      "water_last_bill": {
+        "name": "Water consumption on the last bill",
+        "state_attributes": {
+          "from": {
+            "name": "From"
+          },
+          "until": {
+            "name": "Until"
+          }
+        }
+      }
     }
   }
 }

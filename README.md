@@ -3,25 +3,61 @@
 [![hacs][hacs-badge]][hacs-url]
 [![validate][validate-badge]][validate-url]
 
-Holt die 15-Minuten-Lastgangdaten aus dem
-[Kundenportal der EW Rothrist AG](https://www.ewrothrist.ch/de/services/lastgang.php)
-und speist sie als Langzeit-Statistik in das **Energie-Dashboard** von
-Home Assistant ein — inklusive Backfill der Historie.
+Holt den Stromverbrauch pro Stunde und den abgerechneten Wasserverbrauch aus dem
+[Kundenportal der EW Rothrist AG](https://kundenportal.ewrothrist.ch)
+und speist beides als Langzeit-Statistik in das **Energie-Dashboard** von
+Home Assistant ein, auch rückwirkend.
 
 > Inoffizielle Integration. Weder von der EW Rothrist AG entwickelt noch
 > unterstützt.
 
+## Neues Kundenportal seit Dezember 2026
+
+Die EW Rothrist hat ihr Kundenportal im Dezember 2026 ersetzt. Ältere Versionen
+dieser Integration bekommen seither keine Daten mehr. **Ab Version 0.3.0**
+arbeitet sie mit dem neuen Portal.
+
+Beim Umstieg einmal nötig:
+
+1. Auf [kundenportal.ewrothrist.ch](https://kundenportal.ewrothrist.ch) über
+   **«Passwort vergessen?»** ein neues Passwort setzen. Das Portal verlangt das
+   von allen bisherigen Kunden.
+2. Die Integration aktualisieren und Home Assistant neu starten.
+3. Home Assistant bittet unter *Einstellungen* um eine neue Anmeldung. Dort das
+   neue Passwort eingeben und danach den Code, den das Portal per E-Mail
+   schickt.
+
+Die bisherige Statistik bleibt erhalten. Fehlende Tage werden nachgeholt,
+sobald das neue Portal sie zeigt.
+
+## Einmal im Monat ein Code
+
+Das neue Portal schickt bei jeder Anmeldung einen Code per E-Mail und beendet
+sie nach zehn Stunden. Ganz von selbst kann Home Assistant deshalb keine Werte
+mehr holen. So ist es gelöst:
+
+- Nach jeder Anmeldung holt die Integration alle Werte seit dem letzten Mal. Es
+  geht nichts verloren, denn das Portal behält sie.
+- 30 Tage nach der letzten Anmeldung bittet Home Assistant um die nächste.
+- Früher geht es jederzeit: Einstellungen → Geräte & Dienste → EW Rothrist
+  Smart Meter → ⋮ → **Neu konfigurieren**.
+- Dazwischen zeigen die Sensoren, was zuletzt bekannt war.
+
+Von sich aus fordert die Integration nie einen Code an.
+
 ## Wichtig vorweg: keine Echtzeitdaten
 
-Das Portal aktualisiert die Lastgangdaten **mit mehreren Stunden Verzug**
-(typisch 3–6 h). Die Zähler messen zwar alle 15 Minuten, aber die Werte
-erscheinen erst verzögert im Portal. Diese Integration kann daher **keine
-Live-Leistung** liefern.
+Das Portal zeigt den Stromverbrauch **frühestens am Folgetag**. Diese
+Integration kann daher **keine Live-Leistung** liefern.
 
 Weil die Daten nachträglich eintreffen, wären normale Sensor-Zustände
 falsch. Die Integration importiert die Werte deshalb als **externe
-Langzeit-Statistik** (`ewrothrist:<zählernummer>_energy`) — rückwirkend und
+Langzeit-Statistik** (`ewrothrist:<messpunkt>_energy`), rückwirkend und
 stundengenau, damit sie im Energie-Dashboard korrekt einsortiert werden.
+
+Für **Wasser** kennt das Portal nur die abgerechnete Menge, also einen Wert pro
+Abrechnung (normalerweise pro Quartal). Er steht in der Statistik
+`ewrothrist:<messpunkt>_water` am letzten Tag der Abrechnungsperiode.
 
 Wer Sekundenwerte braucht: Die Smart Meter haben eine lokale
 **Kundenschnittstelle (CII)**, die standardmässig gesperrt ist und bei der
@@ -46,17 +82,19 @@ kopieren und Home Assistant neu starten.
 ## Einrichtung
 
 Einstellungen → Geräte & Dienste → **Integration hinzufügen** → „EW Rothrist
-Smart Meter" → E-Mail-Adresse und Passwort des Kundenportals eingeben.
+Smart Meter" → E-Mail-Adresse und Passwort des Kundenportals eingeben, danach
+den Code aus der E-Mail. Benötigt Home Assistant 2025.11 oder neuer.
 
-Die Zählernummer wird automatisch aus dem Portal gelesen. Beim ersten Lauf
-importiert die Integration die konfigurierte Historie (Standard: 365 Tage).
+Der Messpunkt wird automatisch aus dem Portal gelesen. Beim ersten Lauf
+importiert die Integration die eingestellte Historie. Das dauert für ein Jahr
+etwa eine halbe Minute.
 
 ### Optionen
 
 | Option | Standard | Bedeutung |
 |---|---|---|
-| Abrufintervall | 60 min | Öfter bringt wenig — das Portal aktualisiert nur alle paar Stunden. |
-| Historie beim Erst-Import | 365 Tage | Einmaliger Backfill. Das Portal liefert je nach Zähler ein bis mehrere Jahre. |
+| Abrufintervall | 60 min | 15 bis 240 Minuten, solange die Anmeldung gilt. Öfter bringt keine neueren Werte. |
+| Historie | 365 Tage | So weit zurück werden Stromwerte geholt. Nach jeder Anmeldung wird die ganze Zeit nochmals verglichen, falls das Portal Werte nachgeliefert hat. |
 
 ## Energie-Dashboard
 
@@ -71,57 +109,54 @@ dort als **Statistik**, nicht als Sensor-Entität.
 > Entweder die lokale Messung ersetzen, oder den EWR-Wert nur zum Vergleich
 > in einer `statistics-graph`-Karte nutzen.
 
+Für das Wasser: *Wasserverbrauch → Wasserquelle hinzufügen* → Statistik
+`EW Rothrist Wasser CH…`. In der Jahresansicht erscheint ein Balken pro
+Abrechnung.
+
 ## Entitäten
 
-Ergänzend zur Statistik (informativ — die Daten hinken einige Stunden):
+Ergänzend zur Statistik:
 
 | Entität | Bedeutung |
 |---|---|
-| Letzte Leistung | kW des letzten gelieferten 15-Minuten-Slots |
-| Daten aktuell bis | Zeitstempel des letzten gelieferten Slots |
-| Verbrauch heute (Teildaten) | Summe der bisher gelieferten Slots von heute |
-| Verbrauch gestern | Tagessumme des Vortags |
+| Letzte Leistung | Durchschnittliche Leistung in der letzten gelieferten Stunde |
+| Daten aktuell bis | Ende der letzten gelieferten Stunde |
+| Verbrauch gestern | Tagessumme des Vortags, leer, solange sie fehlt |
+| Verbrauch heute (Teildaten) | Bleibt leer, weil das neue Portal den laufenden Tag nicht zeigt |
+| Wasserverbrauch letzte Abrechnung | Kubikmeter, mit Beginn und Ende der Abrechnungsperiode als Attribute |
 
 ## Wie es funktioniert
 
-Das Portal hat keine öffentliche API. Die Integration meldet sich wie ein
-Browser an (`login.php`, Multipart-Formular) und ruft `lastgang.php` auf
-(`zeitraum=datum`, bis 31 Tage pro Anfrage in 15-Minuten-Auflösung).
+Die Integration verwendet dieselbe JSON-Schnittstelle wie die Webseite des
+Portals.
 
-Die Werte holt sie dann über den **CSV-Export des Portals**
-(`formWork/csvTable.php`) — dieselbe Datei, die der „Als CSV
-exportieren"-Knopf liefert. Das ist ein stabiles, maschinenlesbares Format;
-gegenüber dem HTML-Markup, das die Integration nur noch als Rückfallebene
-parst, ist es deutlich weniger anfällig für Layout-Änderungen (und die
-Nutzdaten sind rund siebenmal kleiner). Der Export ist an die gerade
-gerenderte Tabelle gebunden, deshalb bleibt der Seitenaufruf davor nötig.
-
-Eigenheiten, die dabei berücksichtigt werden:
-
-- Werte sind **mittlere Leistung in kW** je 15-Minuten-Slot
-  (kWh = kW × 0,25).
-- Noch nicht gelieferte Slots stehen als `0.00` in der Tabelle und sind
-  nicht von echten Nullen unterscheidbar. Die Integration schneidet die
-  Null-Serie am Ende ab und holt sie beim nächsten Abruf nach.
-- Jeder Abruf überlappt die letzten 48 Stunden, damit nachträgliche
-  Korrekturen des Netzbetreibers übernommen werden.
-- Zeitumstellungen werden korrekt behandelt (die doppelte Stunde im Herbst
-  wird als `fold=1` aufgelöst).
-- Läuft die Portal-Session ab, meldet sich die Integration automatisch neu
-  an; bei falschem Passwort startet Home Assistant den Reauth-Dialog.
+- **Anmeldung:** Die Integration erneuert sie bei jedem Abruf, bis das Portal sie
+  nach zehn Stunden beendet. Sie speichert die Anmeldung, damit ein Neustart von
+  Home Assistant keinen neuen Code braucht.
+- **Passwort:** Home Assistant speichert es wie bei anderen Integrationen
+  unverschlüsselt in seiner Konfiguration. Verwende deshalb ein eigenes Passwort
+  für das Portal.
+- **Strom:** Bei jedem Abruf holt sie die letzten 14 Tage vor dem neusten Wert
+  nochmals, weil das Portal vorläufige Werte später ersetzt. Beim zweiten Abruf
+  nach der Anmeldung vergleicht sie die ganze eingestellte Historie.
+- **Lücken:** Für Stunden, zu denen das Portal keinen Wert hat, bleibt stehen,
+  was Home Assistant schon kennt. Die laufende Summe nimmt darum nie ab.
+- **Zeitumstellung:** Das Portal liefert die Zeiten mit ihrem Abstand zur
+  Weltzeit. Tage mit 23 oder 25 Stunden stimmen deshalb.
+- **Zertifikat:** Dem Portal fehlt in der Antwort ein Zwischenzertifikat. Die
+  Integration bringt es mit, damit die Verbindung geprüft werden kann.
 
 ## Mitwirken
 
 Fehlerberichte und Pull Requests sind willkommen. Da die Integration am
 Portal hängt, kann eine Änderung seitens der EW Rothrist das Auslesen
-brechen — Issues mit einem (anonymisierten) Ausschnitt der CSV- oder
-HTML-Antwort helfen dann sehr.
+brechen. Eine (anonymisierte) Antwort des Portals hilft dann sehr.
 
-Die Parsing-Logik lässt sich ohne Home Assistant, ohne Netzwerk und ohne
-Abhängigkeiten testen:
+Die Tests laufen ohne Home Assistant, ohne Netzwerk und ohne Abhängigkeiten
+(Python 3.12 oder neuer):
 
 ```bash
-python3 tests/test_parser.py
+python3 -m unittest discover tests
 ```
 
 ## Lizenz

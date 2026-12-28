@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import EwrClient
+from .const import CONF_METER, CONF_SESSION
 from .coordinator import EwrCoordinator
+from .tls import create_ssl_context
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -17,19 +21,27 @@ EwrConfigEntry = ConfigEntry[EwrCoordinator]
 
 async def async_setup_entry(hass: HomeAssistant, entry: EwrConfigEntry) -> bool:
     """Set up from a config entry."""
-    session = async_create_clientsession(hass)
-    client = EwrClient(session, entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
-    coordinator = EwrCoordinator(hass, entry, client, entry.data["meter"])
+
+    @callback
+    def store_session(session: dict[str, Any]) -> None:
+        """Keep the session, so that a restart needs no new code."""
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_SESSION: session}
+        )
+
+    client = EwrClient(
+        async_get_clientsession(hass),
+        entry.data[CONF_EMAIL],
+        entry.data[CONF_PASSWORD],
+        await hass.async_add_executor_job(create_ssl_context),
+        stored=entry.data.get(CONF_SESSION),
+        on_session=store_session,
+    )
+    coordinator = EwrCoordinator(hass, entry, client, entry.data[CONF_METER])
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
-
-
-async def _async_options_updated(hass: HomeAssistant, entry: EwrConfigEntry) -> None:
-    """Reload on option changes (polling interval)."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: EwrConfigEntry) -> bool:
