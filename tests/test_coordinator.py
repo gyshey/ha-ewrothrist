@@ -193,6 +193,12 @@ class OlderValues(CoordinatorTest):
         self.assertEqual({hours[local(2026, 11, 21, h)] for h in range(24)}, {3.0})
         self.assertEqual({v for at, v in hours.items() if at >= local(2026, 11, 22)}, {2.0})
 
+    async def test_do_not_pass_for_the_newest_values(self):
+        polls = self.build(slots(local(2026, 9, 18), *[3.0] * 18, minutes=60))
+        await self.poll(polls, self.EVENING, self.NEXT_HOUR)
+        self.assertEqual(polls.data.data_until, local(2026, 12, 28))
+        self.assertIsNone(polls.data.last_power_kw)
+
     async def test_do_not_get_in_the_way_when_they_cannot_be_read(self):
         polls = self.build(slots(local(2026, 12, 28), 0.5, minutes=60))
         await self.poll(polls, self.EVENING)
@@ -304,6 +310,16 @@ class SensorValues(CoordinatorTest):
         self.assertEqual(data.data_until, local(2026, 12, 28, 0, 45))
         self.assertAlmostEqual(data.last_power_kw, 0.4)
         self.assertEqual((data.energy_yesterday_kwh, data.energy_today_kwh), (24.0, 0.85))
+
+    async def test_last_power_stays_while_the_portal_has_nothing_newer(self):
+        for minutes, energies in ((60, [1.0] * 24), (15, [0.25] * 94)):
+            with self.subTest(minutes=minutes):
+                RECORDER.clear()
+                known = slots(local(2026, 12, 27), *energies, minutes=minutes)
+                polls = self.build(known)
+                await self.poll(polls, *[local(2026, 12, 28, 17, 30)] * 2)
+                self.assertEqual(polls.data.data_until, known[-1].end)
+                self.assertAlmostEqual(polls.data.last_power_kw, 1.0)
 
 
 class Polling(CoordinatorTest):

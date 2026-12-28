@@ -14,7 +14,7 @@ Home Assistant ein, auch rückwirkend.
 ## Neues Kundenportal seit Dezember 2026
 
 Die EW Rothrist hat ihr Kundenportal im Dezember 2026 ersetzt. Ältere Versionen
-dieser Integration bekommen seither keine Daten mehr. **Ab Version 0.3.1**
+dieser Integration bekommen seither keine Daten mehr. **Ab Version 0.3.2**
 arbeitet sie mit dem neuen Portal.
 
 Beim Umstieg einmal nötig:
@@ -87,7 +87,7 @@ den Code aus der E-Mail. Benötigt Home Assistant 2025.11 oder neuer.
 
 Der Messpunkt wird automatisch aus dem Portal gelesen. Beim ersten Lauf
 importiert die Integration die eingestellte Historie. Das dauert für ein Jahr
-etwa eine halbe Minute.
+knapp eine Minute.
 
 ### Optionen
 

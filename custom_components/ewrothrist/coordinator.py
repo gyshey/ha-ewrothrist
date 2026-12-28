@@ -309,6 +309,8 @@ class EwrCoordinator(DataUpdateCoordinator[EwrData]):
         self, slots: list[SlotValue], last_stat_end: datetime | None
     ) -> EwrData:
         last = slots[-1] if slots else None
+        if last and last_stat_end and last.end <= last_stat_end - timedelta(hours=1):
+            last = None  # only older hours were delivered, newer ones are known
         today = dt_util.now().date()
 
         def day_total(day: date) -> float | None:
