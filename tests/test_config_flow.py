@@ -153,6 +153,20 @@ class SigningInAgain(DialogTest):
                 self.assertEqual(entry.data["password"], "alt")
 
 
+class PasswordField(DialogTest):
+    async def test_the_browser_does_not_fill_in_the_password_of_home_assistant(self):
+        """The portal would get it with the next click on OK."""
+        entry = fakes_ha.Entry({"email": EMAIL, "password": "alt", "meter": POWER})
+        for step in ("user", "reauth_confirm", "reconfigure"):
+            with self.subTest(step):
+                form = await getattr(self.open({}, entry), f"async_step_{step}")()
+                field = form["data_schema"]["password"]
+                self.assertEqual(
+                    getattr(field, "config", field),
+                    {"type": "password", "autocomplete": "new-password"},
+                )
+
+
 class Texts(unittest.TestCase):
     def test_every_message_exists_in_every_language(self):
         def keys(node, prefix=""):

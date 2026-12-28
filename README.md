@@ -14,7 +14,7 @@ Home Assistant ein, auch rückwirkend.
 ## Neues Kundenportal seit Dezember 2026
 
 Die EW Rothrist hat ihr Kundenportal im Dezember 2026 ersetzt. Ältere Versionen
-dieser Integration bekommen seither keine Daten mehr. **Ab Version 0.3.0**
+dieser Integration bekommen seither keine Daten mehr. **Ab Version 0.3.1**
 arbeitet sie mit dem neuen Portal.
 
 Beim Umstieg einmal nötig:

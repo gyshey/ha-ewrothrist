@@ -165,7 +165,12 @@ class ConfigFlow:
     _get_reconfigure_entry = _get_reauth_entry
 
     def async_show_form(self, *, step_id, data_schema, errors=None):
-        return {"type": "form", "step_id": step_id, "errors": errors or {}}
+        return {
+            "type": "form",
+            "step_id": step_id,
+            "data_schema": data_schema,
+            "errors": errors or {},
+        }
 
     def async_create_entry(self, *, title, data):
         return {"type": "create_entry", "title": title, "data": data}
@@ -198,6 +203,13 @@ class _Names:
 
     def __getattr__(self, name: str) -> str:
         return name.lower()
+
+
+class TextSelector:
+    """A text field in a dialog, with hints for the browser."""
+
+    def __init__(self, config: dict) -> None:
+        self.config = config
 
 
 def _anything(*_args, **_kwargs):
@@ -247,6 +259,12 @@ def install(recorder: FakeRecorder | None = None) -> None:
         SensorStateClass=_Names(),
     )
     module("homeassistant.helpers.device_registry", DeviceInfo=dict)
+    module(
+        "homeassistant.helpers.selector",
+        TextSelector=TextSelector,
+        TextSelectorConfig=dict,
+        TextSelectorType=_Names(),
+    )
     module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
     module("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
     module(

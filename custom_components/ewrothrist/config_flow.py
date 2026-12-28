@@ -18,6 +18,11 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_CODE, CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .api import (
     EwrActionRequiredError,
@@ -44,14 +49,19 @@ from .tls import create_ssl_context
 
 _LOGGER = logging.getLogger(__name__)
 
+# In a plain text field the browser fills in the password of Home Assistant
+# itself, and the portal would get it with the next click on OK
+PASSWORD_FIELD = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="new-password")
+)
 STEP_USER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_EMAIL): str,
-        vol.Required(CONF_PASSWORD): str,
+        vol.Required(CONF_PASSWORD): PASSWORD_FIELD,
     }
 )
 STEP_CODE_SCHEMA = vol.Schema({vol.Required(CONF_CODE): str})
-STEP_PASSWORD_SCHEMA = vol.Schema({vol.Optional(CONF_PASSWORD): str})
+STEP_PASSWORD_SCHEMA = vol.Schema({vol.Optional(CONF_PASSWORD): PASSWORD_FIELD})
 
 _WANTS_CODE = "wants_code"
 
